@@ -61,6 +61,7 @@ interface IMarketLive {
 ///      test can compare the view's answer with a real fill at the same block.
 contract TestBuyRouter is IUnlockCallback {
     IPoolManager public immutable pm;
+    uint256 public lastSwapGas; // gas of PoolManager.swap plus the output take in the last buy
 
     constructor(IPoolManager pm_) {
         pm = pm_;
@@ -83,11 +84,13 @@ contract TestBuyRouter is IUnlockCallback {
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         require(msg.sender == address(pm), "pm");
         (PoolKey memory key, bool zf, uint256 amountIn, address payer) = abi.decode(data, (PoolKey, bool, uint256, address));
+        uint256 g0 = gasleft();
         BalanceDelta d = pm.swap(
             key,
             SwapParams({zeroForOne: zf, amountSpecified: -int256(amountIn), sqrtPriceLimitX96: zf ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1}),
             ""
         );
+        uint256 swapGasUsed = g0 - gasleft();
         (Currency cin, Currency cout) = zf ? (key.currency0, key.currency1) : (key.currency1, key.currency0);
         int128 inD = zf ? d.amount0() : d.amount1();
         int128 outD = zf ? d.amount1() : d.amount0();
@@ -100,7 +103,9 @@ contract TestBuyRouter is IUnlockCallback {
             pm.settle();
         }
         uint256 got = uint256(uint128(outD));
+        uint256 g1 = gasleft();
         pm.take(cout, payer, got);
+        lastSwapGas = swapGasUsed + (g1 - gasleft());
         return abi.encode(got);
     }
 
@@ -301,7 +306,7 @@ contract C1ViewLiveForkTest is Test {
         sizes[0] = 0.0005 ether;
         sizes[1] = 0.005 ether;
         sizes[2] = 0.02 ether;
-        (uint256[] memory outs, uint8[] memory reasons,) = view_.quote(formKey, sizes, SIM_GAS);
+        (uint256[] memory outs, uint8[] memory reasons,, uint256[] memory swapGas) = view_.quote(formKey, sizes, SIM_GAS);
         for (uint256 i; i < sizes.length; i++) {
             emit log_named_uint("size", sizes[i]);
             emit log_named_uint("out", outs[i]);
@@ -310,6 +315,12 @@ contract C1ViewLiveForkTest is Test {
             vm.prank(buyer);
             uint256 got = router.buy{value: sizes[i]}(formKey, true, sizes[i]);
             assertEq(got, outs[i], "real fill equals quote");
+            uint256 real = router.lastSwapGas();
+            emit log_named_uint("  quoted swap gas", swapGas[i]);
+            emit log_named_uint("  real swap gas", real);
+            // the quote is measured cold; a real buy in the same test can only be as cold or warmer
+            assertGe(swapGas[i] + 5_000, real, "quoted gas covers the real swap");
+            assertLe(swapGas[i], real * 13 / 10, "quoted gas within 30% of the real swap");
             vm.revertToState(snap);
         }
     }
@@ -348,8 +359,9 @@ contract C1ViewLiveForkTest is Test {
         assertLe(tight.available, a.available, "less gas never reports more");
 
         // a buy sized past the first listing, simulated and executed with the same ample gas
-        uint256 size = 0.015 ether;
-        (uint256[] memory outs, uint8[] memory reasons,) = view_.quote(formKey, _one(size), AMPLE_GAS);
+        // sized from the view's own confirmed input so it crosses whatever the live price is
+        uint256 size = a.maxAmountIn / 2; // crosses 9,000 and leaves the second listing above its minimum
+        (uint256[] memory outs, uint8[] memory reasons,,) = view_.quote(formKey, _one(size), AMPLE_GAS);
         assertEq(reasons[0], 0);
         assertGt(outs[0], 9_000e18, "crosses into the second listing");
         vm.prank(buyer);

@@ -106,6 +106,7 @@ contract FlowstateC1View is IUnlockCallback {
         // meaningful when the pair was read (reason not 104 or 105)
         bytes4 otherSelector; // the decoded error when reason is REASON_OTHER_REVERT or REASON_ANSWER_FAILED
         uint256 maxAmountIn; // an exact input confirmed to fill in full (0 when inactive)
+        uint256 swapGasAtMax; // gas that confirmed buy used, measured cold (see quote() for what it covers)
         uint256 available; // tokens that confirmed buy takes; a lower bound on what one buy can take
         uint256 probeCeiling; // tokens the probe reached before it stopped (unconfirmed upper figure)
         bool availableIsFloor; // the probe itself filled in full at PoolManager reserves
@@ -129,7 +130,7 @@ contract FlowstateC1View is IUnlockCallback {
     error WrongHook(address hooks);
     error SimGasRequired();
     error SimGasTooHigh(uint256 simGas);
-    error Simulated(uint256 tokensOut);
+    error Simulated(uint256 tokensOut, uint256 swapGas);
     error Peeked(Peek p);
     error Rated(bool ok, uint256 rate, uint8 gateWhy);
     error HookNotSettled(int256 delta0, int256 delta1);
@@ -194,6 +195,7 @@ contract FlowstateC1View is IUnlockCallback {
             if (reason == REASON_NONE) {
                 a.maxAmountIn = p.reserves;
                 a.available = filled;
+                a.swapGasAtMax = wanted; // on a full fill the third value is the measured gas
                 a.probeCeiling = filled;
                 a.availableIsFloor = true;
             } else if (reason <= 7 && filled != 0) {
@@ -223,10 +225,11 @@ contract FlowstateC1View is IUnlockCallback {
         for (uint256 i; i < 3; i++) {
             uint256 confirmIn = Math.mulDiv(ceilingIn, steps[i], 10_000);
             if (confirmIn == 0) return;
-            (uint8 r, uint256 got,,) = _simulate(key, p.quoteIsCurrency0, confirmIn, simGas);
+            (uint8 r, uint256 got, uint256 gasUsed,) = _simulate(key, p.quoteIsCurrency0, confirmIn, simGas);
             if (r == REASON_NONE && got != 0) {
                 a.maxAmountIn = confirmIn;
                 a.available = got;
+                a.swapGasAtMax = gasUsed;
                 return;
             }
             failedAt = confirmIn;
@@ -235,11 +238,12 @@ contract FlowstateC1View is IUnlockCallback {
         uint256 hi = failedAt;
         for (uint256 j; j < BISECT_STEPS && hi - lo > 1; j++) {
             uint256 mid = lo + (hi - lo) / 2;
-            (uint8 r, uint256 got,,) = _simulate(key, p.quoteIsCurrency0, mid, simGas);
+            (uint8 r, uint256 got, uint256 gasUsed,) = _simulate(key, p.quoteIsCurrency0, mid, simGas);
             if (r == REASON_NONE && got != 0) {
                 lo = mid;
                 a.maxAmountIn = mid;
                 a.available = got;
+                a.swapGasAtMax = gasUsed;
             } else {
                 hi = mid;
             }
@@ -254,11 +258,17 @@ contract FlowstateC1View is IUnlockCallback {
 
     /// @notice Exact tokens out for each exact-input size, or why that size would not fill.
     ///         tokensOut is 0 whenever reasons[i] != 0 (an exact-input buy fills in full or reverts).
+    ///         swapGas[i] is the gas the simulated fill used, measured from just before
+    ///         PoolManager.swap to just after taking the output, cold (nothing pre-warmed): the hook's
+    ///         whole walk, the listing and pool legs, the jar fee and the output transfer. It leaves out
+    ///         the router's own work (its call frames, settling the input, unlock and the transaction
+    ///         base cost), which the router adds. A real route that touched the same contracts earlier
+    ///         in its transaction can cost less. 0 when reasons[i] != 0.
     ///         Reasons: 0, the hook's stop codes 1-7, 100 (other revert), 101 (size above what the
     ///         PoolManager holds of the quote currency), 102, 105. No beacon signal: use answer().
     function quote(PoolKey calldata key, uint256[] calldata amountsIn, uint256 simGas)
         external
-        returns (uint256[] memory tokensOut, uint8[] memory reasons, bytes4[] memory otherSelectors)
+        returns (uint256[] memory tokensOut, uint8[] memory reasons, bytes4[] memory otherSelectors, uint256[] memory swapGas)
     {
         _checkArgs(key, simGas);
         (bool peeked, Peek memory p) = _peek(key);
@@ -267,15 +277,19 @@ contract FlowstateC1View is IUnlockCallback {
         tokensOut = new uint256[](n);
         reasons = new uint8[](n);
         otherSelectors = new bytes4[](n);
+        swapGas = new uint256[](n);
         for (uint256 i; i < n; i++) {
             if (!peeked) {
                 reasons[i] = REASON_PEEK_FAILED;
                 continue;
             }
-            (uint8 reason, uint256 got,, bytes4 sel) = _simulate(key, quoteIsCurrency0, amountsIn[i], simGas);
+            (uint8 reason, uint256 got, uint256 gasUsed, bytes4 sel) = _simulate(key, quoteIsCurrency0, amountsIn[i], simGas);
             reasons[i] = reason;
             otherSelectors[i] = sel;
-            if (reason == REASON_NONE) tokensOut[i] = got;
+            if (reason == REASON_NONE) {
+                tokensOut[i] = got;
+                swapGas[i] = gasUsed;
+            }
         }
     }
 
@@ -349,7 +363,7 @@ contract FlowstateC1View is IUnlockCallback {
     // ------------------------------------------------------------- simulation
 
     /// @dev One exact-input buy inside PoolManager.unlock, read back from the revert.
-    ///      (0, tokensOut, 0, 0) on a full fill; (stop 1-7, filled, wanted, 0) on the hook's
+    ///      (0, tokensOut, swapGas, 0) on a full fill; (stop 1-7, filled, wanted, 0) on the hook's
     ///      ExactInputShortfall; (REASON_OTHER_REVERT, 0, 0, selector) on anything else.
     function _simulate(PoolKey calldata key, bool zeroForOne, uint256 amountIn, uint256 simGas)
         internal
@@ -383,6 +397,7 @@ contract FlowstateC1View is IUnlockCallback {
         // take after it
         uint256 reserve = POST_SWAP_RESERVE + g * FRAME_RESERVE_64THS / 64;
         uint256 swapGas = g > reserve ? g - reserve : 0;
+        uint256 gasStart = gasleft();
         BalanceDelta delta = poolManager.swap{gas: swapGas}(
             key,
             SwapParams({
@@ -400,7 +415,7 @@ contract FlowstateC1View is IUnlockCallback {
         uint256 tokens = out > 0 ? uint256(uint128(out)) : 0;
         // take the output as a router would, so a token that refuses to leave the PoolManager shows here
         if (tokens != 0) poolManager.take(zeroForOne ? key.currency1 : key.currency0, address(this), tokens);
-        revert Simulated(tokens);
+        revert Simulated(tokens, gasStart - gasleft());
     }
 
     /// @dev Only an unwrapped `Simulated` raised by this contract's callback counts as a fill. A hook
@@ -408,8 +423,9 @@ contract FlowstateC1View is IUnlockCallback {
     ///      data, is REASON_OTHER_REVERT. Never reverts.
     function _decode(bytes memory err) internal view returns (uint8 reason, uint256 a, uint256 b, bytes4 sel) {
         sel = _selector(err);
-        if (sel == Simulated.selector && err.length == 36) {
-            return (REASON_NONE, abi.decode(_args(err), (uint256)), 0, bytes4(0));
+        if (sel == Simulated.selector && err.length == 68) {
+            (uint256 tokens, uint256 gasUsed) = abi.decode(_args(err), (uint256, uint256));
+            return (REASON_NONE, tokens, gasUsed, bytes4(0));
         }
         if (sel == CustomRevert.WrappedError.selector) {
             try this.unwrap(err) returns (address target, bytes4 fn, bytes memory inner) {

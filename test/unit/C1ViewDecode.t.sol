@@ -79,7 +79,7 @@ contract ThresholdPM {
         (, , uint256 amountIn) = abi.decode(data, (PoolKey, bool, uint256));
         bytes memory e;
         if (amountIn <= threshold) {
-            e = abi.encodeWithSelector(FlowstateC1View.Simulated.selector, amountIn * 3);
+            e = abi.encodeWithSelector(FlowstateC1View.Simulated.selector, amountIn * 3, uint256(400_000));
         } else {
             // filled = all stock (3 x threshold), wanted = what the hook rate implies (1 per unit in)
             bytes memory inner = abi.encodeWithSelector(FlowstateC1Hook.ExactInputShortfall.selector, threshold * 3, amountIn, uint256(5));
@@ -128,7 +128,7 @@ contract C1ViewDecodeTest is Test {
 
     function test_ForgedStopZero_IsNotAFill() public {
         pm.setErr(_shortfall(1e30, 0, 0));
-        (uint256[] memory outs, uint8[] memory rs,) = v.quote(key, _one(1), G);
+        (uint256[] memory outs, uint8[] memory rs,,) = v.quote(key, _one(1), G);
         assertEq(outs[0], 0);
         assertEq(rs[0], v.REASON_OTHER_REVERT());
         FlowstateC1View.PoolAnswer memory a = v.answer(key, G);
@@ -291,7 +291,7 @@ contract C1ViewDecodeTest is Test {
 
     function test_ManagerReservesExceeded_IsNoReserves() public {
         pm.setErr(_wrap(abi.encodeWithSelector(FlowstateC1Hook.ManagerReservesExceeded.selector, address(0), uint256(2), uint256(1))));
-        (, uint8[] memory rs,) = v.quote(key, _one(2), G);
+        (, uint8[] memory rs,,) = v.quote(key, _one(2), G);
         assertEq(rs[0], v.REASON_NO_RESERVES());
     }
 
@@ -302,5 +302,27 @@ contract C1ViewDecodeTest is Test {
         FlowstateC1View.PoolAnswer[] memory out = v.answerAll(ks, G);
         assertEq(out[0].probeStop, v.NOT_RUN());
         assertEq(out[0].gateWhy, v.NOT_RUN());
+    }
+
+    function test_SimulatedWithoutGas_IsNotAFill() public {
+        // the old one-field form (36 bytes) must not be read as a fill
+        pm.setErr(abi.encodeWithSelector(bytes4(keccak256("Simulated(uint256)")), uint256(1e30)));
+        (uint256[] memory outs, uint8[] memory rs,, uint256[] memory g) = v.quote(key, _one(1), G);
+        assertEq(outs[0], 0);
+        assertEq(rs[0], v.REASON_OTHER_REVERT());
+        assertEq(g[0], 0);
+    }
+
+    function test_SwapGasCarriedThrough() public {
+        ThresholdPM tp = new ThresholdPM(0.25 ether);
+        StubHook h2 = new StubHook(address(tp), address(new StubMarket()));
+        tp.setHook(address(h2));
+        FlowstateC1View v2 = new FlowstateC1View(FlowstateC1Hook(payable(address(h2))));
+        vm.deal(address(tp), 1 ether);
+        PoolKey memory k2 = PoolKey(Currency.wrap(address(0)), Currency.wrap(address(0x1234)), 0, 60, IHooks(address(h2)));
+        (, , , uint256[] memory g) = v2.quote(k2, _one(0.1 ether), G);
+        assertEq(g[0], 400_000);
+        FlowstateC1View.PoolAnswer memory a = v2.answer(k2, G);
+        assertEq(a.swapGasAtMax, 400_000);
     }
 }
