@@ -106,7 +106,7 @@ contract FlowstateC1View is IUnlockCallback {
         // meaningful when the pair was read (reason not 104 or 105)
         bytes4 otherSelector; // the decoded error when reason is REASON_OTHER_REVERT or REASON_ANSWER_FAILED
         uint256 maxAmountIn; // an exact input confirmed to fill in full (0 when inactive)
-        uint256 swapGasAtMax; // gas that confirmed buy used, measured cold (see quote() for what it covers)
+        uint256 swapGasAtMax; // gas that confirmed buy USED, cold; not a gas limit (see quote())
         uint256 available; // tokens that confirmed buy takes; a lower bound on what one buy can take
         uint256 probeCeiling; // tokens the probe reached before it stopped (unconfirmed upper figure)
         bool availableIsFloor; // the probe itself filled in full at PoolManager reserves
@@ -195,7 +195,7 @@ contract FlowstateC1View is IUnlockCallback {
             if (reason == REASON_NONE) {
                 a.maxAmountIn = p.reserves;
                 a.available = filled;
-                a.swapGasAtMax = wanted; // on a full fill the third value is the measured gas
+                a.swapGasAtMax = wanted; // on a full fill _simulate's third value is the measured gas, not `wanted`
                 a.probeCeiling = filled;
                 a.availableIsFloor = true;
             } else if (reason <= 7 && filled != 0) {
@@ -258,12 +258,21 @@ contract FlowstateC1View is IUnlockCallback {
 
     /// @notice Exact tokens out for each exact-input size, or why that size would not fill.
     ///         tokensOut is 0 whenever reasons[i] != 0 (an exact-input buy fills in full or reverts).
-    ///         swapGas[i] is the gas the simulated fill used, measured from just before
+    ///         swapGas[i] is the gas the simulated fill USED, measured from just before
     ///         PoolManager.swap to just after taking the output, cold (nothing pre-warmed): the hook's
-    ///         whole walk, the listing and pool legs, the jar fee and the output transfer. It leaves out
-    ///         the router's own work (its call frames, settling the input, unlock and the transaction
-    ///         base cost), which the router adds. A real route that touched the same contracts earlier
-    ///         in its transaction can cost less. 0 when reasons[i] != 0.
+    ///         whole walk, the listing and pool legs, the jar fee, the output transfer to a fresh
+    ///         address, and this view's own check that the hook settled (about 3k a router does not
+    ///         spend). It leaves out the router's own work (its call frames, settling the input,
+    ///         unlock and the transaction base cost). 0 when reasons[i] != 0.
+    ///         IT IS NOT A GAS LIMIT. The hook keeps gas in reserve at every step and stops early when
+    ///         short, so a call must be GIVEN more than it uses: measured 8.6% to 11.3% more at unlock
+    ///         for one to three listings with a two-frame router, plus 1/64 per extra router frame.
+    ///         The safe limit is simGas itself: an answer at simGas holds for a call whose
+    ///         PoolManager.unlock gets simGas. Use swapGas to rank routes, simGas to set the limit.
+    ///         A real fill can cost MORE than swapGas when the pool's beacon is unlit and the real call
+    ///         has gas to light it (up to ~330k, measured +149k), or when the router is mapped to a
+    ///         partner fee code; LESS when the buyer already holds the token or the route warmed the
+    ///         same contracts earlier.
     ///         Reasons: 0, the hook's stop codes 1-7, 100 (other revert), 101 (size above what the
     ///         PoolManager holds of the quote currency), 102, 105. No beacon signal: use answer().
     function quote(PoolKey calldata key, uint256[] calldata amountsIn, uint256 simGas)
@@ -413,8 +422,12 @@ contract FlowstateC1View is IUnlockCallback {
         if (h0 != 0 || h1 != 0) revert HookNotSettled(h0, h1);
         int128 out = zeroForOne ? delta.amount1() : delta.amount0();
         uint256 tokens = out > 0 ? uint256(uint128(out)) : 0;
-        // take the output as a router would, so a token that refuses to leave the PoolManager shows here
-        if (tokens != 0) poolManager.take(zeroForOne ? key.currency1 : key.currency0, address(this), tokens);
+        // take the output as a router would, so a token that refuses to leave the PoolManager shows here;
+        // to a fresh address per call, so nobody can make the figure read low by pre-funding a fixed one
+        if (tokens != 0) {
+            address sink = address(uint160(uint256(keccak256(abi.encode(key, amountIn, block.number, gasStart)))));
+            poolManager.take(zeroForOne ? key.currency1 : key.currency0, sink, tokens);
+        }
         revert Simulated(tokens, gasStart - gasleft());
     }
 
